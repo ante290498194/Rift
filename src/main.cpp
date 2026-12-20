@@ -1,5 +1,6 @@
 #define _CRT_SECURE_NO_WARNINGS
 #include "imgui.h"
+#include "imgui_internal.h"
 #include "imgui_impl_win32.h"
 #include "imgui_impl_dx11.h"
 #include "data/fonts.h"
@@ -26,6 +27,10 @@
 #pragma comment(lib, "ole32.lib")
 #pragma comment(lib, "winmm.lib")
 #pragma comment(lib, "shell32.lib")
+
+#ifndef APP_VERSION
+#define APP_VERSION "1.3.1"
+#endif
 
 #include "core/config.h"
 #include "core/discord_webhook.h"
@@ -67,7 +72,109 @@ static Glass::Renderer           g_glass_renderer;
 static bool                      g_backdrop_uiblur = true;
 static ImFont*                   g_fontMedium = nullptr;
 static ImFont*                   g_fontSemi = nullptr;
+static ImFont*                   g_fontSmall = nullptr;
+static ImFont*                   g_fontCaption = nullptr;
+static ImFont*                   g_fontBody = nullptr;
+static ImFont*                   g_fontLabel = nullptr;
+static ImFont*                   g_fontHeading = nullptr;
+static ImFont*                   g_fontDisplay = nullptr;
 static ID3D11ShaderResourceView* g_riftLogoTex = nullptr;
+
+// Searchable pages, settings and quick actions for the search panel and
+// command palette. Kept in sync with the pages in ui/app/pages.
+enum SearchAction : int { SA_None = 0, SA_ToggleFarm = 1, SA_JoinDiscord = 2 };
+struct AppSearchEntry {
+    const char* label;
+    const char* sub;
+    const char* keys;
+    Glass::Icon icon;
+    int page;
+    int action;
+    bool quick;
+};
+static const AppSearchEntry kAppSearchEntries[] = {
+    { "Main", "Overview and start farming", "home start stop farm island weapon buddha shiftlock configuration", Glass::Icon::House, 0, SA_None, true },
+    { "Mastery", "Gun and fruit skill grinding", "gun fruit skills grinding keys threshold enable", Glass::Icon::Trophy, 1, SA_None, true },
+    { "Materials", "Farm materials while you grind", "materials leather scrap magma dragon ectoplasm vampire fang mystic droplet fish tail mini tusk", Glass::Icon::Gem, 2, SA_None, true },
+    { "Sea Beasts", "Hunt sea beasts with boats", "sea beasts boats lantern sleigh tiki terror jaw shark", Glass::Icon::Fish, 3, SA_None, true },
+    { "Instinct", "Drain Instinct dodges at Starter Island", "instinct dodge observation haki starter island bandit server hop wait time", Glass::Icon::Eye, 4, SA_None, true },
+    { "Config", "Navigation and behavior options", "settings navigation key auto v3 v4 pickup quest performance mode", Glass::Icon::Gear, 5, SA_None, true },
+    { "Info", "About Rift and community links", "about version author hotkey f7 discord community support invite", Glass::Icon::InfoCircle, 6, SA_None, true },
+    { "Customize", "Personalize the interface", "appearance accent color palette ui refresh always on top fps", Glass::Icon::Palette, 7, SA_None, true },
+    { "Discord Webhook", "Send farming updates to your server", "discord webhook url interval enable delivery status notifications", Glass::Icon::PaperPlane, 8, SA_None, true },
+
+    { "Start / Stop Farming", "Main - Action", "start stop toggle run bot f7 farm", Glass::Icon::Play, 0, SA_ToggleFarm, false },
+    { "Island", "Main - Setting", "map location desert starter colosseum underwater lava green zone snow winter castle haunted cake turtle mansion island", Glass::Icon::MapPin, 0, SA_None, false },
+    { "Weapon", "Main - Setting", "melee sword fruit tool combat weapon", Glass::Icon::Crosshairs, 0, SA_None, false },
+    { "Buddha Fruit", "Main - Setting", "buddha fruit logia defense transform", Glass::Icon::Leaf, 0, SA_None, false },
+    { "Use Shiftlock", "Main - Setting", "shiftlock camera lock mouse", Glass::Icon::Keyboard, 0, SA_None, false },
+    { "Gun Mastery", "Mastery - Setting", "gun farm mastery enable threshold health skill keys", Glass::Icon::Crosshairs, 1, SA_None, false },
+    { "Fruit Mastery", "Mastery - Setting", "fruit farm mastery enable threshold health skill keys", Glass::Icon::Leaf, 1, SA_None, false },
+    { "Farm Materials", "Materials - Setting", "farm materials enable select material", Glass::Icon::Box, 2, SA_None, false },
+    { "Enable Sea Beasts", "Sea Beasts - Setting", "enable sea beasts owned boats lantern sleigh", Glass::Icon::Fish, 3, SA_None, false },
+    { "Enable Instinct", "Instinct - Setting", "enable instinct dodge server hop toggle", Glass::Icon::Eye, 4, SA_None, false },
+    { "Instinct Wait Time", "Instinct - Setting", "instinct wait time seconds after changing server", Glass::Icon::Clock, 4, SA_None, false },
+    { "Navigation Key", "Config - Setting", "navigation key keybind hotkey", Glass::Icon::Keyboard, 5, SA_None, false },
+    { "Auto V3", "Config - Setting", "auto v3 gear third toggle", Glass::Icon::Bolt, 5, SA_None, false },
+    { "Auto V4", "Config - Setting", "auto v4 gear fourth toggle", Glass::Icon::Bolt, 5, SA_None, false },
+    { "Pick Up Quest", "Config - Setting", "pick up quest pickup toggle", Glass::Icon::Box, 5, SA_None, false },
+    { "Performance Mode", "Config - Setting", "performance mode obstacle detection slower toggle", Glass::Icon::Gauge, 5, SA_None, false },
+    { "UI Refresh", "Customize - Setting", "ui refresh fps rate performance slider", Glass::Icon::Sliders, 7, SA_None, false },
+    { "Always on Top", "Customize - Setting", "always on top window toggle", Glass::Icon::Lock, 7, SA_None, false },
+    { "Accent Color", "Customize - Setting", "accent color palette theme appearance", Glass::Icon::Palette, 7, SA_None, false },
+    { "Enable Discord Webhook", "Discord Webhook - Setting", "enable discord webhook toggle notifications", Glass::Icon::PaperPlane, 8, SA_None, false },
+    { "Webhook URL", "Discord Webhook - Setting", "webhook url link endpoint discord", Glass::Icon::Link, 8, SA_None, false },
+    { "Discord Interval", "Discord Webhook - Setting", "discord interval minutes every update", Glass::Icon::Clock, 8, SA_None, false },
+    { "Join Discord", "Info - Action", "join discord community server support invite link", Glass::Icon::Discord, 6, SA_JoinDiscord, false },
+    { "Hotkey F7", "Info - Setting", "hotkey f7 start stop", Glass::Icon::Keyboard, 6, SA_None, false },
+};
+static const int kAppSearchCount = (int)(sizeof(kAppSearchEntries) / sizeof(kAppSearchEntries[0]));
+
+static bool SearchContainsCI(const char* hay, const char* needle) {
+    if (!hay || !needle || !*needle) return true;
+    auto lc = [](char c) { return (c >= 'A' && c <= 'Z') ? (char)(c + 32) : c; };
+    for (const char* h = hay; *h; ++h) {
+        const char* a = h;
+        const char* b = needle;
+        while (*a && *b && lc(*a) == lc(*b)) { ++a; ++b; }
+        if (!*b) return true;
+    }
+    return false;
+}
+static bool SearchTrimCopy(const char* src, char* dst, int cap) {
+    if (!src || cap <= 0) return false;
+    while (*src == ' ' || *src == '\t') ++src;
+    int n = 0;
+    while (*src && n < cap - 1) dst[n++] = *src++;
+    while (n > 0 && (dst[n - 1] == ' ' || dst[n - 1] == '\t')) --n;
+    dst[n] = 0;
+    return n > 0;
+}
+static char SearchLower(char c) { return (c >= 'A' && c <= 'Z') ? (char)(c + 32) : c; }
+static bool SearchEqualsCI(const char* a, const char* b) {
+    if (!a || !b) return false;
+    while (*a && *b) { if (SearchLower(*a++) != SearchLower(*b++)) return false; }
+    return *a == 0 && *b == 0;
+}
+static bool SearchStartsCI(const char* text, const char* prefix) {
+    if (!text || !prefix) return false;
+    while (*prefix) {
+        if (!*text || SearchLower(*text++) != SearchLower(*prefix++)) return false;
+    }
+    return true;
+}
+static int SearchScore(const AppSearchEntry& e, const char* q) {
+    if (!q || !*q) return 1;
+    if (SearchEqualsCI(e.label, q)) return 100;
+    if (SearchStartsCI(e.label, q)) return 90;
+    if (SearchContainsCI(e.label, q)) return 80;
+    if (e.sub && SearchEqualsCI(e.sub, q)) return 70;
+    if (e.sub && SearchStartsCI(e.sub, q)) return 65;
+    if (e.sub && SearchContainsCI(e.sub, q)) return 60;
+    if (SearchContainsCI(e.keys, q)) return 50;
+    return 0;
+}
+struct AppSearchHit { int idx; int score; };
 
 bool  CreateDeviceD3D(HWND);
 void  CleanupDeviceD3D();
@@ -228,6 +335,27 @@ bool LoadRiftLogo() {
     std::vector<BYTE> buf(stride * height);
     hr = converter->CopyPixels(nullptr, stride, (UINT)buf.size(), buf.data());
     if (FAILED(hr)) { converter->Release(); frame->Release(); decoder->Release(); factory->Release(); return false; }
+
+    // Round off the opaque square corners so the mark fits inside rounded badges.
+    {
+        const float w = (float)width, h = (float)height;
+        const float r = std::min(w, h) * 0.30f;
+        const float hx = w * 0.5f, hy = h * 0.5f;
+        const float aa = std::max(1.0f, std::min(w, h) * 0.012f);
+        for (UINT y = 0; y < height; ++y) {
+            BYTE* row = buf.data() + (size_t)y * stride;
+            const float py = (float)y + 0.5f - hy;
+            for (UINT x = 0; x < width; ++x) {
+                const float px = (float)x + 0.5f - hx;
+                const float qx = std::fabs(px) - (hx - r);
+                const float qy = std::fabs(py) - (hy - r);
+                const float ax = std::max(qx, 0.0f), ay = std::max(qy, 0.0f);
+                const float sd = std::sqrt(ax * ax + ay * ay) + std::min(std::max(qx, qy), 0.0f) - r;
+                const float cov = std::min(1.0f, std::max(0.0f, 0.5f - sd / aa));
+                row[x * 4 + 3] = (BYTE)((float)row[x * 4 + 3] * cov + 0.5f);
+            }
+        }
+    }
 
     D3D11_TEXTURE2D_DESC td{};
     td.Width = width; td.Height = height; td.MipLevels = 1; td.ArraySize = 1;
@@ -509,6 +637,409 @@ extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND hWnd, UINT msg
 #include "app/ui_state.inc"
 #include "app/config_apply.inc"
 
+// ---------------------------------------------------------------------------
+// Splash / loading screen
+// ---------------------------------------------------------------------------
+static inline float Spl_Clamp01(float x) { return x < 0.0f ? 0.0f : (x > 1.0f ? 1.0f : x); }
+static inline float Spl_EaseOut(float x) { x = Spl_Clamp01(x); float i = 1.0f - x; return 1.0f - i * i * i; }
+static inline float Spl_Smooth(float x) { x = Spl_Clamp01(x); return x * x * (3.0f - 2.0f * x); }
+static inline ImU32 Spl_Rgba(int r, int g, int b, int a) {
+    r = r < 0 ? 0 : (r > 255 ? 255 : r);
+    g = g < 0 ? 0 : (g > 255 ? 255 : g);
+    b = b < 0 ? 0 : (b > 255 ? 255 : b);
+    a = a < 0 ? 0 : (a > 255 ? 255 : a);
+    return IM_COL32(r, g, b, a);
+}
+static inline ImU32 Spl_Fade(ImU32 col, float a) {
+    float al = (float)((col >> IM_COL32_A_SHIFT) & 0xFF) * Spl_Clamp01(a);
+    return (col & ~IM_COL32_A_MASK) | ((ImU32)(int)(al + 0.5f) << IM_COL32_A_SHIFT);
+}
+static inline ImU32 Spl_Mix(ImU32 a, ImU32 b, float t) {
+    t = Spl_Clamp01(t);
+    auto ch = [&](int sh) {
+        int x = (int)((a >> sh) & 0xFF), y = (int)((b >> sh) & 0xFF);
+        return (int)((float)x + ((float)y - (float)x) * t + 0.5f);
+    };
+    return IM_COL32(ch(IM_COL32_R_SHIFT), ch(IM_COL32_G_SHIFT), ch(IM_COL32_B_SHIFT), ch(IM_COL32_A_SHIFT));
+}
+// Soft radial gradient (triangle fan): one draw command, smooth falloff.
+static void Spl_Glow(ImDrawList* dl, ImVec2 c, float radius, float squashY, ImU32 colIn, ImU32 colOut) {
+    if (!dl || radius <= 0.0f) return;
+    const int seg = 56;
+    const ImVec2 uv = dl->_Data->TexUvWhitePixel;
+    dl->PrimReserve(seg * 3, seg + 2);
+    const unsigned int base = dl->_VtxCurrentIdx;
+    dl->PrimWriteVtx(c, uv, colIn);
+    for (int i = 0; i <= seg; ++i) {
+        float an = 6.28318530718f * (float)i / (float)seg;
+        dl->PrimWriteVtx(ImVec2(c.x + std::cos(an) * radius, c.y + std::sin(an) * radius * squashY), uv, colOut);
+    }
+    for (int i = 0; i < seg; ++i) {
+        dl->PrimWriteIdx((ImDrawIdx)base);
+        dl->PrimWriteIdx((ImDrawIdx)(base + 1 + i));
+        dl->PrimWriteIdx((ImDrawIdx)(base + 2 + i));
+    }
+}
+static ImVec2 Spl_TextSize(ImFont* font, float size, const char* text, float tracking = 0.0f) {
+    if (!font) return ImVec2(0.0f, size);
+    ImVec2 full = font->CalcTextSizeA(size, 99999.0f, 0.0f, text);
+    if (tracking <= 0.0f) return full;
+    float w = 0.0f; int n = 0;
+    for (const char* p = text; *p; ) {
+        const char* q = p + 1; while ((*q & 0xC0) == 0x80) ++q;
+        w += font->CalcTextSizeA(size, 99999.0f, 0.0f, p, q).x; ++n; p = q;
+    }
+    if (n > 1) w += tracking * (float)(n - 1);
+    return ImVec2(w, full.y);
+}
+static void Spl_Text(ImDrawList* dl, ImFont* font, float size, ImVec2 pos, ImU32 col, const char* text, float tracking = 0.0f) {
+    if (!font || !text || !*text) return;
+    if (tracking <= 0.0f) { dl->AddText(font, size, pos, col, text); return; }
+    float x = pos.x;
+    for (const char* p = text; *p; ) {
+        const char* q = p + 1; while ((*q & 0xC0) == 0x80) ++q;
+        dl->AddText(font, size, ImVec2(x, pos.y), col, p, q);
+        x += font->CalcTextSizeA(size, 99999.0f, 0.0f, p, q).x + tracking;
+        p = q;
+    }
+}
+
+static void DrawSplash(ImDrawList* dl, float cw, float ch, float scale, float t, float alpha,
+                       bool lightMode, ImFont* fontMedium, ImFont* fontSemi,
+                       ImTextureID logoTex, bool reduceMotion)
+{
+    if (!dl || alpha <= 0.001f) return;
+    const float mgn = 46.0f, cornerR = 26.0f;
+    const ImVec2 p0(mgn, mgn), p1(cw - mgn, ch - mgn);
+    const float pw = p1.x - p0.x, ph = p1.y - p0.y;
+    if (pw < 260.0f || ph < 280.0f) return;
+    const float cx = (p0.x + p1.x) * 0.5f, cy = (p0.y + p1.y) * 0.5f;
+
+    // Responsive scale: DPI scale, adapted to the card footprint.
+    float fit = std::min(pw / (908.0f * scale), ph / (668.0f * scale));
+    fit = std::max(0.68f, std::min(1.25f, fit));
+    const float k = scale * fit;
+
+    // Timeline (must match the constants used by the main loop).
+    const float DUR = 3.4f, FO = 0.8f, READY_T = 2.45f;
+    const float fadeOut = Spl_Smooth((t - (DUR - FO)) / FO);
+    const float exit = -12.0f * k * fadeOut;
+    const float bob  = reduceMotion ? 0.0f : std::sin(t * 1.6f) * 2.4f * k;
+
+    // Palette (follows active appearance + accent colour).
+    const Glass::MaterialParams& accM = Glass::Params(Glass::Material::Accent);
+    const ImU32 accent = Spl_Rgba((int)(accM.tint_rgb[0] * 255.0f + 0.5f),
+                                  (int)(accM.tint_rgb[1] * 255.0f + 0.5f),
+                                  (int)(accM.tint_rgb[2] * 255.0f + 0.5f), 255);
+    const ImU32 white = Spl_Rgba(255, 255, 255, 255);
+    const ImU32 black = Spl_Rgba(0, 0, 0, 255);
+    const ImU32 accentHi = Spl_Mix(accent, white, 0.42f);
+    const ImU32 ink     = lightMode ? Spl_Rgba(25, 26, 32, 255)    : Spl_Rgba(236, 237, 243, 255);
+    const ImU32 inkSoft = lightMode ? Spl_Rgba(105, 108, 121, 255) : Spl_Rgba(151, 154, 168, 255);
+    const ImU32 panelCol = lightMode ? Spl_Rgba(238, 240, 246, 255) : Spl_Rgba(10, 11, 15, 255);
+
+    // ---- Background surface ------------------------------------------------
+    dl->AddRectFilled(p0, p1, Spl_Fade(panelCol, alpha), cornerR);
+    dl->PushClipRect(p0, p1, true);
+
+    const float pulse = reduceMotion ? 0.66f : (0.68f + 0.32f * std::sin(t * 1.35f));
+    const ImVec2 logoC(cx, cy - 70.0f * k + exit);
+    Spl_Glow(dl, ImVec2(logoC.x, logoC.y + 6.0f * k), 330.0f * k, 0.72f,
+             Spl_Fade(accent, alpha * (lightMode ? 0.15f : 0.135f) * pulse), Spl_Fade(accent, 0.0f));
+    Spl_Glow(dl, logoC, 190.0f * k, 0.85f,
+             Spl_Fade(accent, alpha * 0.145f * pulse), Spl_Fade(accent, 0.0f));
+    Spl_Glow(dl, ImVec2(p0.x + pw * 0.80f, p0.y + ph * 0.28f), 140.0f * k, 0.85f,
+             Spl_Fade(accentHi, alpha * (lightMode ? 0.085f : 0.075f)), Spl_Fade(accentHi, 0.0f));
+    Spl_Glow(dl, ImVec2(p0.x + pw * 0.17f, p0.y + ph * 0.80f), 130.0f * k, 0.82f,
+             Spl_Fade(accent, alpha * (lightMode ? 0.075f : 0.065f)), Spl_Fade(accent, 0.0f));
+    if (!lightMode) {
+        Spl_Glow(dl, ImVec2(cx, p0.y + 62.0f * k), 300.0f * k, 0.16f,
+                 Spl_Fade(white, alpha * 0.06f), Spl_Fade(white, 0.0f));
+    }
+
+    // Faint dot matrix, denser around the brand mark.
+    {
+        const float spacing = 30.0f * k;
+        const float falloffR = std::min(pw, ph) * 0.58f;
+        const float inset = 30.0f * k;
+        const int cols = (int)((pw - inset * 2.0f) / spacing);
+        const int rows = (int)((ph - inset * 2.0f) / spacing);
+        const float gx0 = p0.x + (pw - (float)cols * spacing) * 0.5f;
+        const float gy0 = p0.y + (ph - (float)rows * spacing) * 0.5f;
+        const ImU32 dotCol = lightMode ? black : white;
+        const float dotA = (lightMode ? 0.075f : 0.095f) * alpha;
+        if (dotA > 0.002f) {
+            for (int iy = 0; iy < rows; ++iy) {
+                const float dy = gy0 + (float)iy * spacing;
+                for (int ix = 0; ix < cols; ++ix) {
+                    const float dx = gx0 + (float)ix * spacing;
+                    const float ox = dx - cx, oy = dy - logoC.y;
+                    const float d = std::sqrt(ox * ox + oy * oy);
+                    float w = 1.0f - d / falloffR;
+                    if (w <= 0.0f) continue;
+                    w = w * w * (3.0f - 2.0f * w);
+                    dl->AddCircleFilled(ImVec2(dx, dy), 1.0f * k, Spl_Fade(dotCol, dotA * w), 8);
+                }
+            }
+        }
+    }
+
+    // Card outline + glossy top edge.
+    dl->PopClipRect();
+    dl->AddRect(p0, p1, Spl_Fade(lightMode ? black : white, alpha * (lightMode ? 0.10f : 0.11f)), cornerR, 1.0f);
+    {
+        const float hy = p0.y + 1.2f * k;
+        const ImU32 tr = Spl_Fade(white, 0.0f);
+        const ImU32 hi = Spl_Fade(white, alpha * (lightMode ? 0.55f : 0.20f));
+        const float lx0 = p0.x + cornerR + 8.0f * k, lx1 = p1.x - cornerR - 8.0f * k;
+        const float mx = (lx0 + lx1) * 0.5f;
+        dl->AddRectFilledMultiColor(ImVec2(lx0, hy), ImVec2(mx, hy + 1.3f * k), tr, hi, hi, tr);
+        dl->AddRectFilledMultiColor(ImVec2(mx, hy), ImVec2(lx1, hy + 1.3f * k), hi, tr, tr, hi);
+    }
+
+    // ---- Logo mark ---------------------------------------------------------
+    const float logoA = Spl_Clamp01(t / 0.36f);
+    const float ringA = logoA * alpha;
+    const float popX = Spl_Clamp01(t / 0.62f);
+    float pop = 1.0f; // gentle overshoot: 1 + c3*y^3 + c1*y^2
+    { const float c1 = 1.35f, c3 = c1 + 1.0f, y = popX - 1.0f; pop = 1.0f + c3 * y * y * y + c1 * y * y; }
+    const float badgeBase = 122.0f * k;
+    const float badgeSz = badgeBase * (0.82f + 0.18f * pop);
+    const ImVec2 bC(logoC.x, logoC.y + bob);
+
+    // Orbital rings + slow comet arcs
+    dl->AddCircle(bC, badgeBase * 0.86f, Spl_Fade(ink, ringA * 0.09f), 72, 1.0f);
+    dl->AddCircle(bC, badgeBase * 1.06f, Spl_Fade(ink, ringA * (lightMode ? 0.06f : 0.055f)), 80, 1.0f);
+    auto comet = [&](float radius, float head, float span, float thick, ImU32 col, float aMax) {
+        const int steps = 22;
+        const float a0 = head - span;
+        ImVec2 prev(bC.x + std::cos(a0) * radius, bC.y + std::sin(a0) * radius);
+        for (int i = 1; i <= steps; ++i) {
+            const float u = (float)i / (float)steps;
+            const float an = a0 + span * u;
+            ImVec2 cur(bC.x + std::cos(an) * radius, bC.y + std::sin(an) * radius);
+            dl->AddLine(prev, cur, Spl_Fade(col, aMax * Spl_Smooth(u)), thick);
+            prev = cur;
+        }
+        const ImVec2 hp(bC.x + std::cos(head) * radius, bC.y + std::sin(head) * radius);
+        Spl_Glow(dl, hp, thick * 5.0f, 1.0f, Spl_Fade(col, aMax * 0.5f), Spl_Fade(col, 0.0f));
+        dl->AddCircleFilled(hp, thick * 0.8f, Spl_Fade(col, aMax), 12);
+    };
+    if (!reduceMotion) {
+        const float rot = t * 0.85f;
+        comet(badgeBase * 0.86f, rot, 1.15f, 2.0f * k, accentHi, ringA * (lightMode ? 0.80f : 0.85f));
+        comet(badgeBase * 1.06f, -rot * 0.6f + 2.1f, 0.65f, 1.3f * k, Spl_Mix(ink, accent, 0.35f), ringA * 0.42f);
+    } else {
+        dl->PathArcTo(bC, badgeBase * 0.86f, -0.95f, 0.20f, 28);
+        dl->PathStroke(Spl_Fade(accentHi, ringA * 0.70f), 2.0f * k);
+    }
+
+    // Badge shadow + glass tile
+    Spl_Glow(dl, ImVec2(bC.x, bC.y + badgeBase * 0.17f), badgeBase * 0.80f, 0.72f,
+             Spl_Fade(black, ringA * (lightMode ? 0.10f : 0.34f)), Spl_Fade(black, 0.0f));
+    const ImVec2 b0(bC.x - badgeSz * 0.5f, bC.y - badgeSz * 0.5f);
+    const ImVec2 b1(bC.x + badgeSz * 0.5f, bC.y + badgeSz * 0.5f);
+    const float badgeR = badgeSz * 0.30f;
+    dl->AddRectFilled(b0, b1, Spl_Fade(lightMode ? Spl_Rgba(248, 249, 253, 255) : Spl_Rgba(23, 26, 35, 255), ringA), badgeR);
+    Spl_Glow(dl, ImVec2(bC.x, b0.y + badgeSz * 0.24f), badgeSz * 0.46f, 0.60f,
+             Spl_Fade(white, ringA * (lightMode ? 0.85f : 0.16f)), Spl_Fade(white, 0.0f));
+    Spl_Glow(dl, ImVec2(bC.x, b1.y - badgeSz * 0.10f), badgeSz * 0.50f, 0.45f,
+             Spl_Fade(accent, ringA * (lightMode ? 0.10f : 0.15f)), Spl_Fade(accent, 0.0f));
+    dl->AddRect(ImVec2(b0.x + 0.5f, b0.y + 0.5f), ImVec2(b1.x - 0.5f, b1.y - 0.5f),
+                Spl_Fade(lightMode ? black : white, ringA * (lightMode ? 0.10f : 0.12f)), badgeR, 1.2f);
+    {
+        const float lx0 = b0.x + badgeR, lx1 = b1.x - badgeR;
+        const float mx = (lx0 + lx1) * 0.5f, ly = b0.y + 1.5f * k;
+        const ImU32 tr = Spl_Fade(white, 0.0f);
+        const ImU32 hi = Spl_Fade(white, ringA * (lightMode ? 0.90f : 0.30f));
+        dl->AddRectFilledMultiColor(ImVec2(lx0, ly), ImVec2(mx, ly + 1.3f * k), tr, hi, hi, tr);
+        dl->AddRectFilledMultiColor(ImVec2(mx, ly), ImVec2(lx1, ly + 1.3f * k), hi, tr, tr, hi);
+    }
+    if (logoTex) {
+        const float ls = badgeSz * 0.90f;
+        dl->AddImage(ImTextureRef(logoTex), ImVec2(bC.x - ls * 0.5f, bC.y - ls * 0.5f),
+                     ImVec2(bC.x + ls * 0.5f, bC.y + ls * 0.5f), ImVec2(0, 0), ImVec2(1, 1),
+                     Spl_Fade(white, ringA));
+    } else {
+        Glass::DrawIcon(dl, Glass::Icon::Spark, bC, badgeSz * 0.40f, Spl_Fade(ink, ringA), 2.4f);
+    }
+
+    // ---- Brand text --------------------------------------------------------
+    const float titleSize = 35.0f * k;
+    const ImVec2 titleSz = Spl_TextSize(fontSemi, titleSize, "Rift");
+    const float titleBaseY = logoC.y + badgeBase * 0.5f + 22.0f * k;
+    const float t1 = Spl_EaseOut(Spl_Clamp01((t - 0.26f) / 0.50f));
+    const float rise1 = (1.0f - t1) * 12.0f * k;
+    Spl_Text(dl, fontSemi, titleSize, ImVec2(cx - titleSz.x * 0.5f, titleBaseY + rise1),
+             Spl_Fade(ink, alpha * t1), "Rift");
+
+    const float subSize = 11.5f * k, subTrack = 2.6f * k;
+    const char* subText = "AUTOMATION SUITE";
+    const ImVec2 subSz = Spl_TextSize(fontMedium, subSize, subText, subTrack);
+    const float subBaseY = titleBaseY + titleSz.y + 7.0f * k;
+    const float t2 = Spl_EaseOut(Spl_Clamp01((t - 0.40f) / 0.50f));
+    const float rise2 = (1.0f - t2) * 10.0f * k;
+    Spl_Text(dl, fontMedium, subSize, ImVec2(cx - subSz.x * 0.5f, subBaseY + rise2),
+             Spl_Fade(inkSoft, alpha * t2 * 0.95f), subText, subTrack);
+    if (t2 > 0.002f) {
+        const float ly = subBaseY + subSz.y * 0.5f + rise2;
+        const float gap = 14.0f * k, len = 26.0f * k;
+        const ImU32 lc = Spl_Fade(inkSoft, alpha * t2 * 0.42f);
+        const ImU32 zc = Spl_Fade(inkSoft, 0.0f);
+        const float lxr = cx - subSz.x * 0.5f - gap, lxl = lxr - len;
+        dl->AddRectFilledMultiColor(ImVec2(lxl, ly), ImVec2(lxr, ly + 1.0f), zc, lc, lc, zc);
+        const float rxl = cx + subSz.x * 0.5f + gap, rxr = rxl + len;
+        dl->AddRectFilledMultiColor(ImVec2(rxl, ly), ImVec2(rxr, ly + 1.0f), lc, zc, zc, lc);
+    }
+
+    // ---- Progress block ----------------------------------------------------
+    const float pIn = Spl_EaseOut(Spl_Clamp01((t - 0.55f) / 0.50f));
+    const float pA = alpha * pIn;
+    const float pRise = (1.0f - pIn) * 10.0f * k;
+    const float barW = std::min(340.0f * k, pw - 140.0f * k);
+    const float barH = 6.0f * k;
+    const float barX = cx - barW * 0.5f;
+    const float barY = subBaseY + subSz.y + 62.0f * k + pRise;
+    if (pA > 0.002f) {
+        struct SplStage { float t0, t1, p0, p1; const char* label; };
+        static const SplStage stages[4] = {
+            { 0.00f, 0.72f, 0.00f, 0.30f, "Starting core" },
+            { 0.72f, 1.42f, 0.30f, 0.62f, "Loading configuration" },
+            { 1.42f, 2.08f, 0.62f, 0.88f, "Preparing interface" },
+            { 2.08f, 2.45f, 0.88f, 1.00f, "Finalizing" },
+        };
+        float progress = 1.0f;
+        if (t < READY_T) {
+            progress = 0.0f;
+            for (int i = 0; i < 4; ++i) {
+                if (t >= stages[i].t1) { progress = stages[i].p1; continue; }
+                if (t >= stages[i].t0) {
+                    const float u = Spl_Smooth((t - stages[i].t0) / (stages[i].t1 - stages[i].t0));
+                    progress = stages[i].p0 + (stages[i].p1 - stages[i].p0) * u;
+                }
+                break;
+            }
+        }
+        const bool ready = (t >= READY_T);
+        const char* curLabel = "Starting core";
+        const char* prevLabel = nullptr;
+        float curT0 = 0.0f;
+        if (ready) {
+            curLabel = "Ready"; prevLabel = "Finalizing"; curT0 = READY_T;
+        } else {
+            for (int i = 0; i < 4; ++i) {
+                if (t >= stages[i].t0) {
+                    curLabel = stages[i].label; curT0 = stages[i].t0;
+                    prevLabel = (i > 0) ? stages[i - 1].label : nullptr;
+                }
+            }
+        }
+        const float rawF = Spl_Clamp01((t - curT0) / 0.24f);
+        const float cf = Spl_Smooth(rawF);
+
+        // Label row: status (left) + percentage (right)
+        const float rowH = 18.0f * k;
+        const float labelSize = 14.0f * k;
+        const float rowY = barY - 12.0f * k - rowH;
+        const ImVec2 statSz = Spl_TextSize(fontMedium, labelSize, "Loading configuration");
+        const float rowTextY = rowY + (rowH - statSz.y) * 0.5f;
+        const float slotX = barX + 8.0f * k;
+        const float textX = barX + 24.0f * k;
+        const float slotY = rowY + rowH * 0.5f;
+
+        // Leading indicator: pulsing dot while loading, check icon when ready.
+        {
+            const float dotVis = ready ? (1.0f - cf) : 1.0f;
+            const float dotPulse = reduceMotion ? 0.78f : (0.62f + 0.38f * std::sin(t * 5.2f));
+            if (dotVis > 0.01f) {
+                Spl_Glow(dl, ImVec2(slotX, slotY), 11.0f * k, 1.0f,
+                         Spl_Fade(accent, pA * 0.45f * dotVis * dotPulse), Spl_Fade(accent, 0.0f));
+                dl->AddCircleFilled(ImVec2(slotX, slotY), 3.0f * k, Spl_Fade(accentHi, pA * dotVis), 16);
+            }
+            if (ready && cf > 0.004f) {
+                Glass::DrawIcon(dl, Glass::Icon::CheckCircle, ImVec2(slotX, slotY), 17.0f * k,
+                                Spl_Fade(accent, pA * cf), 2.0f);
+            }
+        }
+        auto drawStatus = [&](const char* txt, float a, float dy) {
+            if (!txt || a <= 0.004f) return;
+            Spl_Text(dl, fontMedium, labelSize, ImVec2(textX, rowTextY + dy),
+                     Spl_Fade(ink, pA * a * 0.94f), txt);
+        };
+        const float prevA = 1.0f - Spl_Smooth(Spl_Clamp01(rawF / 0.45f));
+        const float curA  = Spl_Smooth(Spl_Clamp01((rawF - 0.40f) / 0.60f));
+        if (prevLabel) drawStatus(prevLabel, prevA, -5.0f * k * (1.0f - prevA));
+        drawStatus(curLabel, curA, 7.0f * k * (1.0f - curA));
+
+        int pct = (int)(progress * 100.0f + 0.0001f);
+        if (progress < 0.999f && pct >= 100) pct = 99;
+        if (progress >= 0.999f) pct = 100;
+        char pctBuf[16]; std::snprintf(pctBuf, sizeof(pctBuf), "%d%%", pct);
+        const ImVec2 pctSz = Spl_TextSize(fontMedium, labelSize, pctBuf);
+        const ImU32 pctCol = ready ? accent : inkSoft;
+        dl->AddText(fontMedium, labelSize, ImVec2(barX + barW - pctSz.x, rowTextY),
+                    Spl_Fade(pctCol, pA * (ready ? 0.98f : 0.95f)), pctBuf);
+
+        // Progress bar
+        const float trackR = barH * 0.5f;
+        dl->AddRectFilled(ImVec2(barX, barY), ImVec2(barX + barW, barY + barH),
+                          Spl_Fade(lightMode ? black : white, pA * (lightMode ? 0.08f : 0.09f)), trackR);
+        dl->AddRect(ImVec2(barX + 0.5f, barY + 0.5f), ImVec2(barX + barW - 0.5f, barY + barH - 0.5f),
+                    Spl_Fade(lightMode ? black : white, pA * (lightMode ? 0.08f : 0.10f)), trackR, 1.0f);
+        const float fillW = barW * progress;
+        if (fillW > 0.5f) {
+            const float drawW = std::max(fillW, barH);
+            dl->AddRectFilled(ImVec2(barX, barY), ImVec2(barX + drawW, barY + barH), Spl_Fade(accent, pA), trackR);
+            if (drawW > barH * 1.6f) {
+                dl->AddRectFilledMultiColor(ImVec2(barX + trackR, barY), ImVec2(barX + drawW - trackR, barY + barH),
+                                            Spl_Fade(accent, pA), Spl_Fade(accentHi, pA),
+                                            Spl_Fade(accentHi, pA), Spl_Fade(accent, pA));
+            }
+            const ImVec2 tip(barX + drawW - trackR, barY + barH * 0.5f);
+            Spl_Glow(dl, tip, 4.8f * barH, 1.0f, Spl_Fade(accentHi, pA * 0.38f), Spl_Fade(accentHi, 0.0f));
+            dl->AddCircleFilled(tip, trackR, Spl_Fade(Spl_Mix(accentHi, white, 0.35f), pA), 20);
+            if (!reduceMotion && !ready && drawW > barH * 1.6f) {
+                const float shX = barX + ((std::fmod(t * 0.85f, 1.25f) - 0.12f) * barW);
+                if (shX > barX + trackR && shX < barX + drawW - barH) {
+                    dl->PushClipRect(ImVec2(barX + 1.0f, barY + 1.0f), ImVec2(barX + drawW - trackR, barY + barH - 1.0f), true);
+                    Spl_Glow(dl, ImVec2(shX, barY + barH * 0.5f), 26.0f * k, 0.35f, Spl_Fade(white, pA * 0.42f), Spl_Fade(white, 0.0f));
+                    dl->PopClipRect();
+                }
+            }
+        }
+    }
+
+    // ---- Footer ------------------------------------------------------------
+    const float fIn = Spl_EaseOut(Spl_Clamp01((t - 0.70f) / 0.50f));
+    const float fA = alpha * fIn;
+    if (fA > 0.002f) {
+        const float footSize = 12.5f * k;
+        const float footMidY = p1.y - 27.0f * k;
+        const char* hint = "Start / Stop";
+        const ImVec2 hintSz = Spl_TextSize(fontMedium, footSize, hint);
+        const char ver[] = "Version " APP_VERSION;
+        const ImVec2 verSz = Spl_TextSize(fontMedium, footSize, ver);
+        const ImVec2 vdot(p0.x + 28.0f * k, footMidY);
+        Spl_Glow(dl, vdot, 9.0f * k, 1.0f, Spl_Fade(accent, fA * 0.55f), Spl_Fade(accent, 0.0f));
+        dl->AddCircleFilled(vdot, 3.2f * k, Spl_Fade(accent, fA), 16);
+        dl->AddText(fontMedium, footSize, ImVec2(p0.x + 40.0f * k, footMidY - verSz.y * 0.5f),
+                    Spl_Fade(inkSoft, fA * 0.98f), ver);
+        const float keyW = 30.0f * k, keyH = 21.0f * k, keyGap = 9.0f * k;
+        const float hintX = p1.x - 28.0f * k - hintSz.x;
+        const ImVec2 k0(hintX - keyGap - keyW, footMidY - keyH * 0.5f);
+        const ImVec2 k1(hintX - keyGap, footMidY + keyH * 0.5f);
+        dl->AddRectFilled(k0, k1, Spl_Fade(lightMode ? black : white, fA * (lightMode ? 0.055f : 0.075f)), 6.5f * k);
+        dl->AddRect(ImVec2(k0.x + 0.5f, k0.y + 0.5f), ImVec2(k1.x - 0.5f, k1.y - 0.5f),
+                    Spl_Fade(lightMode ? black : white, fA * (lightMode ? 0.13f : 0.17f)), 6.5f * k, 1.0f);
+        const float keySize = 10.0f * k;
+        const ImVec2 keySz = Spl_TextSize(fontSemi, keySize, "F7");
+        dl->AddText(fontSemi, keySize, ImVec2(k0.x + (keyW - keySz.x) * 0.5f, footMidY - keySz.y * 0.5f),
+                    Spl_Fade(ink, fA * 0.92f), "F7");
+        dl->AddText(fontMedium, footSize, ImVec2(hintX, footMidY - hintSz.y * 0.5f),
+                    Spl_Fade(inkSoft, fA * 0.96f), hint);
+    }
+}
+
 int APIENTRY wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int)
 {
     (void)hInstance;
@@ -607,18 +1138,29 @@ int APIENTRY wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int)
     ImFontConfig font_cfg; font_cfg.FontDataOwnedByAtlas = false;
     ImFont* font_medium   = io.Fonts->AddFontFromMemoryTTF(inter_medium.data(),   (int)inter_medium.size(),   17.0f, &font_cfg);
     ImFont* font_semibold = io.Fonts->AddFontFromMemoryTTF(inter_semibold.data(), (int)inter_semibold.size(), 26.0f, &font_cfg);
-    IM_ASSERT(font_medium && font_semibold);
-    io.FontDefault = font_medium;
+    ImFont* font_small    = io.Fonts->AddFontFromMemoryTTF(inter_medium.data(),   (int)inter_medium.size(),   13.0f, &font_cfg);
+    ImFont* font_caption  = io.Fonts->AddFontFromMemoryTTF(inter_semibold.data(), (int)inter_semibold.size(), 13.0f, &font_cfg);
+    ImFont* font_body     = io.Fonts->AddFontFromMemoryTTF(inter_medium.data(),   (int)inter_medium.size(),   15.5f, &font_cfg);
+    ImFont* font_label    = io.Fonts->AddFontFromMemoryTTF(inter_semibold.data(), (int)inter_semibold.size(), 15.5f, &font_cfg);
+    ImFont* font_heading  = io.Fonts->AddFontFromMemoryTTF(inter_semibold.data(), (int)inter_semibold.size(), 20.0f, &font_cfg);
+    ImFont* font_display  = io.Fonts->AddFontFromMemoryTTF(inter_semibold.data(), (int)inter_semibold.size(), 24.0f, &font_cfg);
+    IM_ASSERT(font_medium && font_semibold && font_small && font_caption && font_body && font_label && font_heading && font_display);
+    io.FontDefault = font_body;
     g_fontMedium = font_medium;
     g_fontSemi = font_semibold;
+    g_fontSmall = font_small;
+    g_fontCaption = font_caption;
+    g_fontBody = font_body;
+    g_fontLabel = font_label;
+    g_fontHeading = font_heading;
+    g_fontDisplay = font_display;
+    Glass::SetFonts(font_small, font_caption, font_body, font_label, font_heading, font_display);
     std::string fa_solid_path  = AssetPath("data\\fa\\fa-solid-900.ttf",  nullptr);
     ImFont* fa_solid = io.Fonts->AddFontFromFileTTF(fa_solid_path.c_str(), 32.0f);
     std::string fa_brands_path = AssetPath("data\\fa\\fa-brands-400.ttf", nullptr);
     ImFont* fa_brands = io.Fonts->AddFontFromFileTTF(fa_brands_path.c_str(), 32.0f);
     if (fa_solid) Glass::SetIconFont(fa_solid);
     if (fa_brands) Glass::SetIconFontBrands(fa_brands);
-    std::string hello_path = AssetPath("data\\Sacramento-Regular.ttf", nullptr);
-    ImFont* hello_font = io.Fonts->AddFontFromFileTTF(hello_path.c_str(), 150.0f);
     if (!g_glass_renderer.Init(g_pd3dDevice, g_pd3dDeviceContext)) {
         ::MessageBoxA(hwnd, "Glass renderer init failed (shader compile?)", "Error", MB_OK | MB_ICONERROR);
         return 1;
@@ -723,22 +1265,34 @@ int APIENTRY wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int)
         ImVec2 cursor_local = ImVec2(io.MousePos.x - (float)wr.left, io.MousePos.y - (float)wr.top);
         g_glass_renderer.BeginFrame(cw, ch, origin_x, origin_y,
                                     g_backdrop.width(), g_backdrop.height(), cursor_local);
+        static bool search_focus_req = false, search_open = false, search_input_active = false;
+        static int  search_sel = 0;
+        static char search_last_q[64] = "";
         if (io.KeyCtrl) {
-            if (ImGui::IsKeyPressed(ImGuiKey_Comma, false)) page = 4;
+            if (ImGui::IsKeyPressed(ImGuiKey_Comma, false)) page = 5;
             if (ImGui::IsKeyPressed(ImGuiKey_L,     false)) appearance ^= 1;
             if (ImGui::IsKeyPressed(ImGuiKey_1, false)) page = 0;
             if (ImGui::IsKeyPressed(ImGuiKey_2, false)) page = 1;
             if (ImGui::IsKeyPressed(ImGuiKey_3, false)) page = 2;
             if (ImGui::IsKeyPressed(ImGuiKey_4, false)) page = 3;
             if (ImGui::IsKeyPressed(ImGuiKey_5, false)) page = 4;
-            if (ImGui::IsKeyPressed(ImGuiKey_0, false)) page = 7;
+            if (ImGui::IsKeyPressed(ImGuiKey_0, false)) page = 8;
+            if (ImGui::IsKeyPressed(ImGuiKey_K, false)) {
+                search_open = false;
+                ImGui::ClearActiveID();
+                Glass::CommandPaletteToggle();
+            }
+            if (ImGui::IsKeyPressed(ImGuiKey_F, false)) {
+                search_focus_req = true;
+                search_open = true;
+            }
         }
         static float idleT = 0.0f;
         if (io.MouseDelta.x != 0.0f || io.MouseDelta.y != 0.0f || io.MouseWheel != 0.0f || ImGui::IsAnyMouseDown()) idleT = 0.0f; else idleT += io.DeltaTime;
         bool hideChrome = fxAutoHide && idleT > 3.0f;
         if (ImGui::IsMouseClicked(ImGuiMouseButton_Right)) {
-            static const char* cm[] = { "Search\xE2\x80\xA6", "Account Settings", "Refresh", "Sign Out" };
-            Glass::ContextMenuOpen(io.MousePos.x, io.MousePos.y, cm, 4, 3);
+            static const char* cm[] = { "Search\xE2\x80\xA6", "Command Palette", "Config", "Customize" };
+            Glass::ContextMenuOpen(io.MousePos.x, io.MousePos.y, cm, 4, -1);
         }
         static int prevL = wr.left, prevT = wr.top;
         static float tiltx = 0.0f, tilty = 0.0f;
@@ -757,7 +1311,8 @@ int APIENTRY wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int)
         float rise = (1.0f - ent) * 18.0f;
         ImGui::SetNextWindowPos(ImVec2(cw * 0.5f, ch * 0.5f + rise), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
         Glass::SetAppearance(appearance);
-        io.FontDefault = boldText ? font_semibold : font_medium;
+        Glass::SetReduceMotion(reduceMotion);
+        io.FontDefault = boldText ? Glass::FontLabel() : Glass::FontBody();
         (void)uiScale;
         io.FontGlobalScale = fontScale;
         { float ds = uiDensity==0 ? 0.72f : (uiDensity==2 ? 1.28f : 1.0f); Glass::SetDensity(ds); }
@@ -799,21 +1354,22 @@ int APIENTRY wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int)
         static int dispPage = 0; static float pageT = 1.0f;
         static int dispScreen = 0; static float authT = 1.0f;
         int screen = 1;
-        static float helloT = -1.0f;
-        if (screen != dispScreen) { dispScreen = screen; authT = 0.2f; if (screen == 1) helloT = 0.0f; }
+        static float splashT = -1.0f;
+        if (screen != dispScreen) { dispScreen = screen; authT = 0.2f; if (screen == 1) splashT = 0.0f; }
         authT += io.DeltaTime * (reduceMotion ? 30.0f : 7.0f * animSpeed); if (authT > 1.0f) authT = 1.0f;
         float authA = authT * authT * (3.0f - 2.0f * authT);
-        const float HELLO_DUR = 3.4f, HELLO_FI = 0.5f, HELLO_FO = 0.8f;
-        float helloSplash = 0.0f;
-        if (helloT >= 0.0f) {
-            helloT += io.DeltaTime;
-            if (helloT >= HELLO_DUR) helloT = -1.0f;
+        const float SPLASH_DUR = 3.4f, SPLASH_FI = 0.45f, SPLASH_FO = 0.8f;
+        float splashA = 0.0f;
+        if (splashT >= 0.0f) {
+            splashT += io.DeltaTime;
+            if (splashT >= SPLASH_DUR) splashT = -1.0f;
         }
-        if (helloT >= 0.0f) {
-            helloSplash = (helloT < HELLO_FI) ? (helloT / HELLO_FI)
-                        : (helloT > HELLO_DUR - HELLO_FO ? (HELLO_DUR - helloT) / HELLO_FO : 1.0f);
-            helloSplash = helloSplash < 0 ? 0 : (helloSplash > 1 ? 1 : helloSplash);
-            float dashReveal = (helloT - (HELLO_DUR - HELLO_FO)) / HELLO_FO;
+        if (splashT >= 0.0f) {
+            if (splashT < SPLASH_FI)                          splashA = Spl_Smooth(splashT / SPLASH_FI);
+            else if (splashT > SPLASH_DUR - SPLASH_FO)        splashA = Spl_Smooth((SPLASH_DUR - splashT) / SPLASH_FO);
+            else                                              splashA = 1.0f;
+            splashA = splashA < 0 ? 0 : (splashA > 1 ? 1 : splashA);
+            float dashReveal = (splashT - (SPLASH_DUR - SPLASH_FO)) / SPLASH_FO;
             dashReveal = dashReveal < 0 ? 0 : (dashReveal > 1 ? 1 : dashReveal);
             dashReveal = dashReveal * dashReveal * (3.0f - 2.0f * dashReveal);
             authA *= dashReveal;
@@ -835,42 +1391,123 @@ int APIENTRY wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int)
             ImVec2 o = ImGui::GetCursorScreenPos();
             float innerW = ImGui::GetContentRegionAvail().x;
             float innerH = ImGui::GetContentRegionAvail().y;
-            float sideW = sidebarW * scale;
+            float sideW = 230.0f * scale;
             ImDrawList* wdl = ImGui::GetWindowDrawList();
-            Glass::Icon navIcons[] = { Glass::Icon::House, Glass::Icon::Trophy, Glass::Icon::Gem, Glass::Icon::Fish, Glass::Icon::Gear, Glass::Icon::InfoCircle, Glass::Icon::Palette, Glass::Icon::PaperPlane };
-            const char* navLabels[] = { "Main", "Mastery", "Materials", "Sea Beasts", "Config", "Info", "Customize", "Discord Webhook" };
-            ImU32 navTints[] = { IM_COL32(10,132,255,255), IM_COL32(255,149,0,255), IM_COL32(52,199,89,255), IM_COL32(255,69,58,255), IM_COL32(94,92,230,255), IM_COL32(142,142,147,255), IM_COL32(255,204,0,255), IM_COL32(255,60,60,255) };
-            const int navCount = 8;
-            { float bs = 40.0f * uiScale;
-              Glass::Primitive badge; badge.cx = o.x + bs*0.5f; badge.cy = o.y + bs*0.5f;
-              badge.hw = bs*0.5f; badge.hh = bs*0.5f; badge.corner_radius = 12.0f*uiScale; badge.fade = 1.0f; badge.material = Glass::Material::Thin;
-              g_glass_renderer.Submit(badge);
-              if (g_riftLogoTex) {
-                  float is = 40.0f * 0.62f * uiScale;
-                  wdl->AddImage(g_riftLogoTex, ImVec2(badge.cx - is * 0.5f, badge.cy - bs * 0.02f - is * 0.5f),
-                                ImVec2(badge.cx + is * 0.5f, badge.cy - bs * 0.02f + is * 0.5f),
-                                ImVec2(0, 0), ImVec2(1, 1), IM_COL32(255, 255, 255, 255));
-              } else {
-                  Glass::DrawIcon(wdl, Glass::Icon::Cube, ImVec2(badge.cx, badge.cy - bs * 0.02f), 40.0f * 0.62f, IM_COL32(255, 255, 255, 255), 2.8f);
-              }
-                 wdl->AddText(font_semibold, 22.0f*uiScale, ImVec2(o.x + bs + 12.0f*uiScale, o.y + 8.0f*uiScale), IM_COL32(236,237,243,255), "Rift"); }
-            ImGui::SetCursorScreenPos(ImVec2(o.x, o.y + 64.0f*uiScale));
+            Glass::Icon navIcons[] = { Glass::Icon::House, Glass::Icon::Trophy, Glass::Icon::Gem, Glass::Icon::Fish, Glass::Icon::Eye, Glass::Icon::Gear, Glass::Icon::InfoCircle, Glass::Icon::Palette, Glass::Icon::PaperPlane };
+            const char* navLabels[] = { "Main", "Mastery", "Materials", "Sea Beasts", "Instinct", "Config", "Info", "Customize", "Discord Webhook" };
+            ImU32 navTints[] = { IM_COL32(10,132,255,255), IM_COL32(255,149,0,255), IM_COL32(52,199,89,255), IM_COL32(255,69,58,255), IM_COL32(48,176,199,255), IM_COL32(94,92,230,255), IM_COL32(142,142,147,255), IM_COL32(255,204,0,255), IM_COL32(88,101,242,255) };
+            const int navCount = 9;
+            {
+                const float bs = 40.0f;
+                ImVec2 bmin(o.x + 4.0f, o.y + 10.0f), bmax(bmin.x + bs, bmin.y + bs);
+                Glass::Primitive badge; badge.cx = bmin.x + bs * 0.5f; badge.cy = bmin.y + bs * 0.5f;
+                badge.hw = bs * 0.5f; badge.hh = bs * 0.5f; badge.corner_radius = 12.0f; badge.fade = 1.0f;
+                badge.material = Glass::Material::Thin;
+                g_glass_renderer.Submit(badge);
+                wdl->AddRectFilled(bmin, bmax, appearance == 1 ? IM_COL32(255,255,255,235) : IM_COL32(255,255,255,16), 12.0f);
+                if (g_riftLogoTex) {
+                    wdl->AddImage(g_riftLogoTex, bmin, bmax,
+                                  ImVec2(0, 0), ImVec2(1, 1), IM_COL32(255, 255, 255, 255));
+                } else {
+                    Glass::DrawIcon(wdl, Glass::Icon::Cube, ImVec2(badge.cx, badge.cy), bs * 0.62f,
+                                    appearance == 1 ? IM_COL32(24, 28, 40, 255) : IM_COL32(255, 255, 255, 255), 2.8f);
+                }
+                wdl->AddRect(bmin, bmax, appearance == 1 ? IM_COL32(20,22,30,26) : IM_COL32(255,255,255,34), 12.0f, 0, 1.0f);
+                wdl->AddText(Glass::FontHeading(), 20.0f, ImVec2(o.x + 54.0f, o.y + 7.0f), Glass::InkColor(), "Rift");
+                wdl->AddText(Glass::FontSmall(), 13.0f, ImVec2(o.x + 55.0f, o.y + 29.0f), Glass::InkSoftColor(), "Macro Suite");
+                char verbuf[32]; std::snprintf(verbuf, sizeof(verbuf), "v%s", APP_VERSION);
+                ImFont* vf = Glass::FontCaption();
+                ImVec2 vts = vf->CalcTextSizeA(13.0f, 99999.0f, 0.0f, verbuf);
+                float vw = vts.x + 14.0f;
+                ImVec2 v0(o.x + sideW - 8.0f - vw, o.y + 19.0f), v1(o.x + sideW - 8.0f, o.y + 41.0f);
+                wdl->AddRectFilled(v0, v1, appearance == 1 ? IM_COL32(20,22,30,14) : IM_COL32(255,255,255,18), 11.0f);
+                wdl->AddRect(v0, v1, appearance == 1 ? IM_COL32(20,22,30,22) : IM_COL32(255,255,255,26), 11.0f, 0, 1.0f);
+                wdl->AddText(vf, 13.0f, ImVec2(v0.x + 7.0f, v0.y + (22.0f - 13.0f) * 0.5f), Glass::InkSoftColor(), verbuf);
+            }
+            wdl->AddLine(ImVec2(o.x + 8.0f, o.y + 58.0f), ImVec2(o.x + sideW - 8.0f, o.y + 58.0f),
+                         appearance == 1 ? IM_COL32(20, 22, 30, 24) : IM_COL32(255, 255, 255, 28), 1.0f);
+            wdl->AddText(Glass::FontCaption(), 13.0f, ImVec2(o.x + 16.0f, o.y + 69.0f), Glass::InkSoftColor(), "MENU");
+            ImGui::SetCursorScreenPos(ImVec2(o.x + 4.0f, o.y + 92.0f));
             int navCur = (page < navCount) ? page : -1;
-            int navRes = Glass::SidebarNav("nav", navIcons, navLabels, navTints, navCount, navCur, sideW - 8.0f, 50.0f*uiScale);
+            int navRes = Glass::SidebarNav("nav", navIcons, navLabels, navTints, navCount, navCur, sideW - 8.0f, 46.0f);
             if (navRes >= 0) page = navRes;
-            float sepX = o.x + sideW + 10.0f;
-            wdl->AddLine(ImVec2(sepX, o.y + 4.0f),       ImVec2(sepX, o.y + innerH - 4.0f),       IM_COL32(0,0,0,28), 1.0f);
-            wdl->AddLine(ImVec2(sepX + 1.0f, o.y + 4.0f), ImVec2(sepX + 1.0f, o.y + innerH - 4.0f), IM_COL32(255,255,255,40), 1.0f);
-            float contentX = o.x + sideW + 30.0f;
-            float contentW = innerW - sideW - 30.0f;
-            bool wideSurface = (dispPage == 7 || dispPage >= 100);
+            float sepX = o.x + sideW + 4.0f;
+            wdl->AddLine(ImVec2(sepX, o.y + 8.0f), ImVec2(sepX, o.y + innerH - 8.0f),
+                         appearance == 1 ? IM_COL32(20, 22, 30, 24) : IM_COL32(255, 255, 255, 28), 1.0f);
+            wdl->AddLine(ImVec2(sepX + 1.0f, o.y + 8.0f), ImVec2(sepX + 1.0f, o.y + innerH - 8.0f),
+                         appearance == 1 ? IM_COL32(255, 255, 255, 160) : IM_COL32(0, 0, 0, 26), 1.0f);
+            {
+                const bool running = g_ctx->bot->running();
+                float ex = o.x + 6.0f, ey = o.y + innerH - 68.0f, ew = sideW - 12.0f, eh = 60.0f;
+                Glass::Primitive ep; ep.cx = ex + ew * 0.5f; ep.cy = ey + eh * 0.5f;
+                ep.hw = ew * 0.5f; ep.hh = eh * 0.5f; ep.corner_radius = 14.0f; ep.fade = 1.0f;
+                ep.material = Glass::Material::Thin;
+                g_glass_renderer.Submit(ep);
+                ImVec2 e0(ex, ey), e1(ex + ew, ey + eh);
+                wdl->AddRectFilled(e0, e1, appearance == 1 ? IM_COL32(255,255,255,150) : IM_COL32(255,255,255,10), 14.0f);
+                wdl->AddRect(e0, e1, appearance == 1 ? IM_COL32(20,22,30,26) : IM_COL32(255,255,255,34), 14.0f, 0, 1.0f);
+                float cy = ey + eh * 0.5f;
+                if (running && !reduceMotion) {
+                    float pulse = 0.5f + 0.5f * sinf((float)ImGui::GetTime() * 2.2f);
+                    wdl->AddCircleFilled(ImVec2(ex + 22.0f, cy), 6.0f + 4.0f * pulse,
+                                         IM_COL32(52, 199, 89, (int)(34.0f * (1.0f - pulse))), 24);
+                }
+                wdl->AddCircleFilled(ImVec2(ex + 22.0f, cy), 4.5f, IM_COL32(52, 199, 89, 255), 16);
+                wdl->AddText(Glass::FontLabel(), 15.5f, ImVec2(ex + 38.0f, ey + 11.0f), Glass::InkColor(), "Engine");
+                wdl->AddText(Glass::FontSmall(), 13.0f, ImVec2(ex + 38.0f, ey + 31.0f), Glass::InkSoftColor(),
+                             running ? "Running" : "Ready");
+                ImVec2 k0(ex + ew - 42.0f, cy - 12.0f), k1(ex + ew - 12.0f, cy + 12.0f);
+                wdl->AddRectFilled(k0, k1, appearance == 1 ? IM_COL32(20,22,30,16) : IM_COL32(255,255,255,18), 7.0f);
+                wdl->AddRect(k0, k1, appearance == 1 ? IM_COL32(20,22,30,22) : IM_COL32(255,255,255,26), 7.0f, 0, 1.0f);
+                ImFont* kf = Glass::FontCaption();
+                ImVec2 kts = kf->CalcTextSizeA(13.0f, 99999.0f, 0.0f, "F7");
+                wdl->AddText(kf, 13.0f, ImVec2(k0.x + (30.0f - kts.x) * 0.5f, k0.y + (24.0f - 13.0f) * 0.5f),
+                             Glass::InkSoftColor(), "F7");
+            }
+            float contentX = o.x + sideW + 28.0f;
+            float contentW = innerW - sideW - 28.0f;
+            bool wideSurface = (dispPage == 8 || dispPage >= 100);
             if (!wideSurface && contentW > 700.0f * scale) contentW = 700.0f * scale;
-            float searchW = 240.0f * scale;
-            ImGui::SetCursorScreenPos(ImVec2(contentX, o.y));
+            float searchW = 300.0f * scale;
+            float searchMax = contentW - 190.0f * scale;
+            if (searchMax < 120.0f * scale) searchMax = 120.0f * scale;
+            if (searchW > searchMax) searchW = searchMax;
+            ImVec2 search_field_min(contentX, o.y + 6.0f);
+            ImVec2 search_field_max(contentX + searchW, o.y + 46.0f);
+            ImGui::SetCursorScreenPos(search_field_min);
+            if (search_focus_req) {
+                ImGui::SetKeyboardFocusHere();
+                search_focus_req = false;
+                search_open = true;
+            }
             Glass::SearchField(searchbuf, (int)sizeof(searchbuf), "Search", searchW);
-            ImGui::SetCursorScreenPos(ImVec2(contentX + searchW + 12.0f, o.y));
-            if (Glass::IconButton("hdr_close", Glass::Icon::Xmark, 40.0f)) ::PostMessage(hwnd, WM_CLOSE, 0, 0);
-            float bodyY = o.y + 50.0f;
+            search_input_active = Glass::FieldWasFocused();
+            if (search_input_active) search_open = true;
+            if (std::strcmp(search_last_q, searchbuf) != 0) {
+                std::snprintf(search_last_q, sizeof(search_last_q), "%s", searchbuf);
+                search_sel = 0;
+            }
+            if (search_open && ImGui::IsKeyPressed(ImGuiKey_Escape)) {
+                searchbuf[0] = 0;
+                search_last_q[0] = 0;
+                search_open = false;
+                search_sel = 0;
+                ImGui::ClearActiveID();
+            }
+            float closeX = contentX + contentW - 36.0f;
+            ImGui::SetCursorScreenPos(ImVec2(closeX, o.y + 8.0f));
+            if (Glass::IconButton("hdr_close", Glass::Icon::Xmark, 36.0f)) ::PostMessage(hwnd, WM_CLOSE, 0, 0);
+            {
+                const bool running = g_ctx->bot->running();
+                const char* ptext = running ? "Farming" : "Ready";
+                ImU32 pcol = running ? IM_COL32(52, 199, 89, 255) : Glass::AccentColor();
+                float pw = Glass::StatusPillWidth(ptext, 28.0f);
+                ImGui::SetCursorScreenPos(ImVec2(closeX - 8.0f - pw, o.y + 12.0f));
+                Glass::StatusPill(ptext, pcol, 28.0f);
+            }
+            wdl->AddLine(ImVec2(contentX, o.y + 54.0f), ImVec2(contentX + contentW, o.y + 54.0f),
+                         appearance == 1 ? IM_COL32(20, 22, 30, 24) : IM_COL32(255, 255, 255, 28), 1.0f);
+            float bodyY = o.y + 62.0f;
             float viewH = o.y + innerH - bodyY;
             ImGui::SetCursorScreenPos(ImVec2(contentX, bodyY + overscroll));
             ImGui::BeginChild("content", ImVec2(contentW, viewH), 0,
@@ -906,7 +1543,9 @@ int APIENTRY wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int)
             g_glass_renderer.SetSubmitFade(authA * pageA);
             style.Alpha = ent * authA * pageA; if (style.Alpha > 1.0f) style.Alpha = 1.0f;
             ImGui::Dummy(ImVec2(0, 4.0f + (1.0f - pageA) * 18.0f));
+            Glass::SetContentTint((dispPage >= 0 && dispPage < navCount) ? navTints[dispPage] : 0);
             #include "app/pages.inc"
+            Glass::SetContentTint(0);
             g_glass_renderer.SetSubmitFade(authA);
             style.Alpha = ent * authA; if (style.Alpha > 1.0f) style.Alpha = 1.0f;
             scrollMaxStored = ImGui::GetScrollMaxY();
@@ -914,18 +1553,192 @@ int APIENTRY wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int)
             ImGui::PopClipRect();
             ImGui::EndChild();
             g_glass_renderer.ClearClipRect();
+            auto run_search_entry = [&](int idx) {
+                if (idx < 0 || idx >= kAppSearchCount) return;
+                const AppSearchEntry& e = kAppSearchEntries[idx];
+                if (e.action == SA_ToggleFarm) {
+                    if (g_ctx->bot->running()) {
+                        g_ctx->bot->toggle();
+                    } else {
+                        std::vector<af::RobloxInstance> list = af::list_instances(g_ctx->bot->game.off);
+                        if (list.size() > 1) {
+                            page = 0;
+                            g_pick_request = true;
+                        } else if (list.size() == 1) {
+                            g_ctx->bot->select_instance(list[0].pid, list[0].user);
+                            g_ctx->bot->toggle();
+                        } else {
+                            g_ctx->bot->select_instance(0, std::string());
+                            g_ctx->bot->toggle();
+                        }
+                    }
+                } else if (e.action == SA_JoinDiscord) {
+                    ::ShellExecuteW(nullptr, L"open", L"https://discord.gg/XdZHYacHMa", nullptr, nullptr, SW_SHOWNORMAL);
+                    Glass::Notify(Glass::Icon::ShareNodes, IM_COL32(10, 132, 255, 255), "Info", "Discord", "Opening invite link...");
+                } else if (e.page >= 0) {
+                    page = e.page;
+                }
+                searchbuf[0] = 0;
+                search_last_q[0] = 0;
+                search_open = false;
+                search_sel = 0;
+                ImGui::ClearActiveID();
+            };
+
             Glass::DrawColorPickerModal();
             Glass::DrawActionSheet();
+
+            // ---- Live search results under the top search bar ----
+            if (search_open) {
+                char query[64] = "";
+                const bool hasQuery = SearchTrimCopy(searchbuf, query, (int)sizeof(query));
+                int matches[64]; int nm = 0;
+                if (!hasQuery) {
+                    for (int i = 0; i < kAppSearchCount && nm < 64; ++i)
+                        if (kAppSearchEntries[i].quick) matches[nm++] = i;
+                } else {
+                    AppSearchHit hits[64]; int nh = 0;
+                    for (int i = 0; i < kAppSearchCount && nh < 64; ++i) {
+                        int score = SearchScore(kAppSearchEntries[i], query);
+                        if (score <= 0) continue;
+                        int pos = nh;
+                        while (pos > 0 && hits[pos - 1].score < score) {
+                            hits[pos] = hits[pos - 1];
+                            --pos;
+                        }
+                        hits[pos].idx = i;
+                        hits[pos].score = score;
+                        ++nh;
+                    }
+                    for (int i = 0; i < nh; ++i) matches[nm++] = hits[i].idx;
+                }
+                int activate_idx = -1;
+                bool nav_key = false;
+                if (nm > 0) {
+                    if (search_sel < 0) search_sel = 0;
+                    if (search_sel >= nm) search_sel = nm - 1;
+                    if (ImGui::IsKeyPressed(ImGuiKey_DownArrow, true)) { search_sel = (search_sel + 1) % nm; nav_key = true; }
+                    if (ImGui::IsKeyPressed(ImGuiKey_UpArrow, true)) { search_sel = (search_sel + nm - 1) % nm; nav_key = true; }
+                    if (ImGui::IsKeyPressed(ImGuiKey_Enter) || ImGui::IsKeyPressed(ImGuiKey_KeypadEnter))
+                        activate_idx = matches[search_sel];
+                }
+                bool popup_drawn = false;
+                ImVec2 pop_min(0.0f, 0.0f), pop_max(0.0f, 0.0f);
+                if (activate_idx < 0) {
+                    const int maxRows = 8;
+                    const int visible = nm < maxRows ? nm : maxRows;
+                    const float rowh = 42.0f, pad = 6.0f, noResH = 48.0f;
+                    const float listH = nm > 0 ? (pad * 2.0f + visible * rowh) : noResH;
+                    const float rw = std::min(std::max(searchW, 360.0f * scale), contentW);
+                    const float px = contentX;
+                    const float py = o.y + 52.0f;
+                    pop_min = ImVec2(px, py);
+                    pop_max = ImVec2(px + rw, py + listH);
+                    ImGui::SetCursorScreenPos(pop_min);
+                    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
+                    ImGui::BeginChild("##search_results", ImVec2(rw, listH), 0,
+                                      ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoScrollbar |
+                                      ImGuiWindowFlags_NoScrollWithMouse | ImGuiWindowFlags_NoSavedSettings |
+                                      ImGuiWindowFlags_NoMove);
+                    ImDrawList* sdl = ImGui::GetWindowDrawList();
+                    const float pause = pageA * authA;
+                    Glass::Primitive bg;
+                    bg.cx = px + rw * 0.5f; bg.cy = py + listH * 0.5f;
+                    bg.hw = rw * 0.5f; bg.hh = listH * 0.5f;
+                    bg.corner_radius = 18.0f; bg.fade = pause; bg.material = Glass::Material::Thick;
+                    g_glass_renderer.SubmitOverlay(bg);
+                    Glass::DrawUIBlurPanel(sdl, pop_min, pop_max, 18.0f, pause, IM_COL32(22, 23, 29, 118));
+                    sdl->AddRectFilled(pop_min, pop_max,
+                                       appearance == 1 ? IM_COL32(248, 249, 252, 248) : IM_COL32(24, 26, 33, 248), 18.0f);
+                    sdl->AddRect(pop_min, pop_max,
+                                 appearance == 1 ? IM_COL32(20, 22, 30, 34) : IM_COL32(255, 255, 255, 36), 18.0f, 0, 1.0f);
+                    int clicked = -1;
+                    if (nm == 0) {
+                        Glass::DrawIcon(sdl, Glass::Icon::Search, ImVec2(px + 26.0f, py + noResH * 0.5f),
+                                        15.0f, Glass::InkSoftColor(), 2.0f);
+                        sdl->AddText(Glass::FontBody(), 15.0f, ImVec2(px + 44.0f, py + (noResH - 15.0f) * 0.5f),
+                                     Glass::InkSoftColor(), "No results");
+                    } else {
+                        int first = search_sel >= maxRows ? search_sel - (maxRows - 1) : 0;
+                        if (first > nm - visible) first = nm - visible;
+                        if (first < 0) first = 0;
+                        for (int k = 0; k < visible; ++k) {
+                            int mi = first + k;
+                            int ei = matches[mi];
+                            const AppSearchEntry& e = kAppSearchEntries[ei];
+                            float ry = py + pad + k * rowh;
+                            bool selected = (mi == search_sel);
+                            ImGui::PushID(k);
+                            ImGui::SetCursorScreenPos(ImVec2(px + 6.0f, ry));
+                            ImGui::InvisibleButton("##sr", ImVec2(rw - 12.0f, rowh - 2.0f), ImGuiButtonFlags_AllowOverlap);
+                            bool hov = ImGui::IsItemHovered();
+                            if (hov && !nav_key && (io.MouseDelta.x != 0.0f || io.MouseDelta.y != 0.0f)) {
+                                selected = true;
+                                search_sel = mi;
+                            }
+                            if (ImGui::IsItemDeactivated() && hov) clicked = ei;
+                            ImGui::PopID();
+                            if (selected)
+                                sdl->AddRectFilled(ImVec2(px + 6.0f, ry), ImVec2(px + rw - 6.0f, ry + rowh - 2.0f),
+                                                   Glass::WithAlpha(Glass::AccentColor(), 0.86f), 11.0f);
+                            else if (hov)
+                                sdl->AddRectFilled(ImVec2(px + 6.0f, ry), ImVec2(px + rw - 6.0f, ry + rowh - 2.0f),
+                                                   Glass::WithAlpha(Glass::InkColor(), 0.10f), 11.0f);
+                            ImU32 ink = selected ? IM_COL32(255, 255, 255, 255) : Glass::InkColor();
+                            ImU32 inkSoft = selected ? IM_COL32(255, 255, 255, 200) : Glass::InkSoftColor();
+                            Glass::DrawIcon(sdl, e.icon, ImVec2(px + 28.0f, ry + (rowh - 2.0f) * 0.5f),
+                                            15.0f, inkSoft, 2.0f);
+                            sdl->AddText(Glass::FontLabel(), 15.0f,
+                                         ImVec2(px + 48.0f, ry + (rowh - 2.0f - 15.0f) * 0.5f), ink, e.label);
+                            if (e.sub && *e.sub) {
+                                ImFont* sf = Glass::FontSmall();
+                                ImVec2 sts = sf->CalcTextSizeA(12.5f, 99999.0f, 0.0f, e.sub);
+                                sdl->AddText(sf, 12.5f,
+                                             ImVec2(px + rw - 18.0f - sts.x, ry + (rowh - 2.0f - 12.5f) * 0.5f),
+                                             inkSoft, e.sub);
+                            }
+                        }
+                    }
+                    ImGui::EndChild();
+                    ImGui::PopStyleVar();
+                    popup_drawn = true;
+                    if (clicked >= 0) activate_idx = clicked;
+                }
+                if (activate_idx >= 0) {
+                    run_search_entry(activate_idx);
+                } else if (search_open && io.MouseClicked[0]) {
+                    ImVec2 mp = io.MousePos;
+                    bool inField = mp.x >= search_field_min.x && mp.x <= search_field_max.x &&
+                                   mp.y >= search_field_min.y && mp.y <= search_field_max.y;
+                    bool inPop = popup_drawn && mp.x >= pop_min.x && mp.x <= pop_max.x &&
+                                 mp.y >= pop_min.y && mp.y <= pop_max.y;
+                    if (!inField && !inPop) { search_open = false; search_sel = 0; }
+                }
+            }
+
             {
-              static const char* cmds[200]; static int ncmds = 0;
-              if (ncmds == 0) {
-                  const char* pages[8] = { "General","Display","Battery","Storage","Customize","View Profile","Account Settings","Apps" };
-                  for (int i=0;i<8;i++) cmds[ncmds++] = pages[i];
-                  int sc = Glass::SurfaceCount();
-                  for (int i=0;i<sc && ncmds<200;++i) cmds[ncmds++] = Glass::SurfaceName(i);
+              static const char* cmds[128]; static const char* cmdKeys[128]; static int cmdMap[128]; static int ncmd = 0;
+              if (ncmd == 0) {
+                  for (int i = 0; i < kAppSearchCount && ncmd < 128; ++i) {
+                      cmds[ncmd] = kAppSearchEntries[i].label;
+                      cmdKeys[ncmd] = kAppSearchEntries[i].keys;
+                      cmdMap[ncmd] = i;
+                      ++ncmd;
+                  }
               }
-              int r = Glass::DrawCommandPalette(cmds, ncmds);
-              if (r >= 0) page = (r < 8) ? r : (100 + (r - 8));
+              int r = Glass::DrawCommandPalette(cmds, ncmd, cmdKeys);
+              if (r >= 0 && r < ncmd) run_search_entry(cmdMap[r]);
+            }
+
+            {
+              int cmr = Glass::DrawContextMenu();
+              if (cmr == 0) { search_focus_req = true; search_open = true; }
+              else if (cmr == 1) {
+                  search_open = false;
+                  ImGui::ClearActiveID();
+                  Glass::CommandPaletteToggle();
+              } else if (cmr == 2) page = 5;
+              else if (cmr == 3) page = 7;
             }
             g_glass_renderer.SetSubmitFade(1.0f);
             style.Alpha = ent;
@@ -968,45 +1781,11 @@ int APIENTRY wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int)
         }
         Glass::DrawNotifications((float)cw, (float)ch);
         Glass::DrawBanner((float)cw);
-        if (helloT >= 0.0f && helloSplash > 0.001f) {
+        if (splashT >= 0.0f && splashA > 0.001f) {
             ImDrawList* fdl = ImGui::GetForegroundDrawList();
-            const float mgn = 46.0f;
-            fdl->AddRectFilled(ImVec2(mgn, mgn), ImVec2((float)cw - mgn, (float)ch - mgn),
-                               IM_COL32(9, 10, 13, (int)(255 * helloSplash)), 26.0f);
-            float logoA = helloSplash * (helloT < 0.9f ? (helloT / 0.9f) : 1.0f);
-            logoA = logoA < 0 ? 0 : (logoA > 1 ? 1 : logoA);
-            if (g_riftLogoTex) {
-                float is = 116.0f * scale;
-                ImVec2 center(cw * 0.5f, ch * 0.5f - 120.0f * scale);
-                fdl->AddImage(g_riftLogoTex, ImVec2(center.x - is * 0.5f, center.y - is * 0.5f),
-                              ImVec2(center.x + is * 0.5f, center.y + is * 0.5f),
-                              ImVec2(0, 0), ImVec2(1, 1), IM_COL32(255, 255, 255, (int)(235 * logoA)));
-            } else {
-                Glass::DrawIcon(fdl, Glass::Icon::Spark, ImVec2(cw * 0.5f, ch * 0.5f - 120.0f * scale),
-                                116.0f * scale, IM_COL32(255, 255, 255, (int)(235 * logoA)), 2.5f);
-            }
-            static const char* greet[] = { "hello", "Bonjour", "Hola" };
-            const int N = 3;
-            float body = HELLO_DUR - HELLO_FO;
-            float per  = body / (float)N;
-            int gi = (int)(helloT / per); if (gi < 0) gi = 0; if (gi >= N) gi = N - 1;
-            float local = helloT - gi * per;
-            float rev  = local / (per * 0.5f); rev = rev < 0 ? 0 : (rev > 1 ? 1 : rev);
-            float ease = 1.0f - (1.0f - rev) * (1.0f - rev);
-            float gout = 1.0f - (local - per * 0.74f) / (per * 0.26f);
-            gout = gout < 0 ? 0 : (gout > 1 ? 1 : gout);
-            float gA = helloSplash * gout;
-            const char* txt = greet[gi];
-            float fsz = 138.0f * scale;
-            ImVec2 ts = hello_font ? hello_font->CalcTextSizeA(fsz, 99999.0f, 0.0f, txt)
-                                   : ImGui::CalcTextSize(txt);
-            ImVec2 pos(cw * 0.5f - ts.x * 0.5f, ch * 0.5f - ts.y * 0.5f + 38.0f * scale);
-            fdl->PushClipRect(ImVec2(pos.x - 12.0f, pos.y - 50.0f),
-                              ImVec2(pos.x + ts.x * ease + 8.0f, pos.y + ts.y + 50.0f), true);
-            ImU32 hc = IM_COL32(255, 255, 255, (int)(255 * gA));
-            if (hello_font) fdl->AddText(hello_font, fsz, pos, hc, txt);
-            else            fdl->AddText(pos, hc, txt);
-            fdl->PopClipRect();
+            DrawSplash(fdl, (float)cw, (float)ch, scale, splashT, splashA,
+                       appearance == 1, font_medium, font_semibold,
+                       (ImTextureID)(intptr_t)g_riftLogoTex, reduceMotion);
         }
         if (fxShowFps) {
             ImDrawList* fdl = ImGui::GetForegroundDrawList();
@@ -1070,9 +1849,8 @@ LRESULT WINAPI WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
     case WM_SYSCOMMAND:
         if ((wParam & 0xfff0) == SC_KEYMENU) return 0;
         break;
-    case WM_KEYDOWN:
-        if (wParam == VK_ESCAPE) { ::PostMessageW(hWnd, WM_CLOSE, 0, 0); return 0; }
-        break;
+    // Escape is handled by the UI (closes search, command palette, menus and
+    // modals). Do not close the whole window here.
     case WM_DESTROY:
         ::PostQuitMessage(0);
         return 0;
